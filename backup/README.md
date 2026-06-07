@@ -1,3 +1,5 @@
+![MeasureDesign logo](../imgs/md_logo.png)
+
 # ClickUp Backup Script
 
 This repository contains a Python-based backup script for exporting ClickUp workspace data into a structured backup format. The script is designed to help preserve important ClickUp content such as spaces, lists, tasks, comments, and related assets for archival and recovery purposes.

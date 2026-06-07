@@ -1,3 +1,7 @@
+![MeasureDesign logo](imgs/md_logo.png)
+
+You can find an article about this piece of software **[here](https://www.measuredesign.cz)** on our blog.
+
 # ClickUp Backup Toolkit
 
 This repository contains tools for working with ClickUp data outside the platform. It brings together three separate parts of the workflow: backup, restore, and viewer.

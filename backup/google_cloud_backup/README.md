@@ -1,3 +1,5 @@
+![MeasureDesign logo](../../imgs/md_logo.png)
+
 # ClickUp Backup and Notification Scripts
 
 NOTE: This version of the code is not meant to be directly executable locally because of how the google cloud lib and environment work.

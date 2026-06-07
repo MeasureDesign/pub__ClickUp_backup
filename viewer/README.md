@@ -1,8 +1,11 @@
-![screenshot](md_imgs/clickup_restore_screen_1.png)
+![MeasureDesign logo](../imgs/md_logo.png)
+
 
 # ClickUp backup viewer
 * This html viewer enables the user to see the contents of a backup of ClickUp spaces in case the service is completely not-available. 
 * As this is meant as last-resort option, some corners have been cut in possible user experience as this tool should ideally never be used.
+
+![screenshot](md_imgs/clickup_restore_screen_1.png)
 
 ## Usage
 * The file viewer.html has to be copied into a folder which contains the backup json file of a specific ClickUp space and the attachments.

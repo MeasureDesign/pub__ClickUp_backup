@@ -1,3 +1,5 @@
+![MeasureDesign logo](../imgs/md_logo.png)
+
 # ClickUp restore script
 - supports restoring the entire backup (the `all` option) or restoring only a single space
 - prepared executables for Windows and macOS (x86_64 and arm64) - Intel/Apple Silicon

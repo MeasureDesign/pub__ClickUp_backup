@@ -1,3 +1,5 @@
+![MeasureDesign logo](../../imgs/md_logo.png)
+
 # ClickUp Backup and Notification Scripts
 
 NOTE: This version of the code is meant tobe executed locally.
