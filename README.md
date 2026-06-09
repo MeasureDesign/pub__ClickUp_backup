@@ -1,6 +1,6 @@
 ![MeasureDesign logo](imgs/md_logo.png)
 
-You can find an article about this piece of software **[here](https://www.measuredesign.cz)** on our blog.
+You can find an article about this piece of software **[here](https://www.measuredesign.cz/en/blog/how-and-why-we-back-up-clickup)** on our blog.
 
 # ClickUp Backup Toolkit
 
