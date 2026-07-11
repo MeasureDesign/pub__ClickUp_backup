@@ -12,13 +12,18 @@ import random
 import shutil
 
 
+def env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
 # Find the newest backup folder based on a timestamp embedded in the folder name.
-# This is used to identify the most recent backup run directory so the script can
-# inspect its manifest or clean it up after the run is complete.
 def newest_folder_by_name(base_dir: str | Path) -> Path:
     base: Path = Path(base_dir)
 
-    candidates: list = []
+    candidates: list[tuple[datetime, Path]] = []
     for p in base.iterdir():
         if not p.is_dir():
             continue
@@ -41,9 +46,56 @@ def newest_folder_by_name(base_dir: str | Path) -> Path:
     return max(candidates, key=lambda x: x[0])[1]
 
 
+def build_notification_text(timestamp_str: str, rc: int, manifest: dict | None) -> str:
+    if not manifest:
+        return (
+            f"The ClickUp backup script FAILED in production environment - {timestamp_str}\n"
+            f"Child process return code: {rc}\n"
+            "No valid manifest.json was found."
+        )
+
+    status = manifest.get("run_status", "UNKNOWN")
+    lines = [
+        f"The ClickUp backup script finished with status {status} - {timestamp_str}",
+        f"Child process return code: {rc}",
+        f"Spaces: {manifest.get('spaces_ok')}/{manifest.get('spaces_planned')} ok",
+        f"Tasks: {manifest.get('tasks')}",
+    ]
+
+    if "attachments_found" in manifest:
+        lines.append(
+            f"Attachments: {manifest.get('attachments_downloaded')}/"
+            f"{manifest.get('attachments_found')} downloaded; "
+            f"failed={manifest.get('attachments_failed')}; "
+            f"failure_ratio={manifest.get('attachment_failure_ratio'):.2%}"
+            if isinstance(manifest.get("attachment_failure_ratio"), (int, float))
+            else f"Attachments: {manifest.get('attachments_downloaded')}/"
+                 f"{manifest.get('attachments_found')} downloaded; "
+                 f"failed={manifest.get('attachments_failed')}"
+        )
+        lines.append(
+            "Attachment failure breakdown: "
+            f"auth={manifest.get('attachment_auth_failures')}, "
+            f"not_found={manifest.get('attachment_not_found')}, "
+            f"http={manifest.get('attachment_http_failures')}, "
+            f"html={manifest.get('attachment_html_responses')}, "
+            f"redirect={manifest.get('attachment_redirect_failures')}, "
+            f"size_mismatch={manifest.get('attachment_size_mismatches')}, "
+            f"network={manifest.get('attachment_network_failures')}"
+        )
+
+    lines.extend([
+        f"Errors: total={manifest.get('errors_total')}, "
+        f"critical={manifest.get('critical_errors')}, "
+        f"noncritical={manifest.get('noncritical_errors')}",
+        f"Log errors path: {manifest.get('path_to_log_errors')}",
+    ])
+
+    return "\n".join(lines)
+
+
 # Run the backup script as a subprocess, collect its output, evaluate whether
 # the run succeeded, and send a notification email about the result.
-# This function acts as the main coordinator for execution and reporting.
 def run_backup_and_notify() -> int:
     this_dir = Path(__file__).resolve().parent
     backup_script_path = this_dir / "backup_cloud.py"
@@ -59,8 +111,7 @@ def run_backup_and_notify() -> int:
         text=True,
     )
 
-    pid = p.pid
-    print(f"Started backup, PID={pid}")
+    print(f"Started backup, PID={p.pid}")
 
     stdout, stderr = p.communicate()
     rc = p.returncode
@@ -73,11 +124,11 @@ def run_backup_and_notify() -> int:
         print("=== backup stderr ===")
         print(stderr)
 
-    success = (rc == 0)
     manifest = None
+    manifest_status = "NO_MANIFEST"
 
     try:
-        newest_folder = this_dir / newest_folder_by_name(this_dir)
+        newest_folder = newest_folder_by_name(this_dir)
     except FileNotFoundError:
         print("Backup folder not found.")
         newest_folder = None
@@ -87,31 +138,28 @@ def run_backup_and_notify() -> int:
         if manifest_path.exists():
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                success = success and (manifest.get("run_status") == "SUCCESS")
+                manifest_status = str(manifest.get("run_status", "UNKNOWN"))
             except json.JSONDecodeError:
                 print(f"Invalid manifest JSON: {manifest_path}")
-                success = False
+                manifest_status = "INVALID_MANIFEST"
         else:
             print(f"Manifest not found: {manifest_path}")
-            success = False
-    else:
-        success = False
 
-    timestamp_str: str = datetime.now().strftime('%d/%m/%Y %H:%M:%S')
-    timestamp: datetime = datetime.now()
+    success = rc == 0 and manifest_status == "SUCCESS"
 
-    if success and (
-        (timestamp.year == 2026 and timestamp.month == 3 and timestamp.day == 31) or
-        (timestamp.year == 2026 and timestamp.month == 4 and timestamp.day in [1, 2])
-    ):
+    timestamp_str = datetime.now().strftime('%d/%m/%Y %H:%M:%S')
+    send_success_emails = env_bool("SEND_SUCCESS_EMAILS", False)
+
+    mail_sent = True
+    if success and send_success_emails:
         mail_sent = send_mailjet(
             "ClickUp backup SUCCESS",
-            f"The ClickUp backup script SUCCEEDED in production environment - {timestamp_str}"
+            build_notification_text(timestamp_str, rc, manifest),
         )
-    else:
+    elif not success:
         mail_sent = send_mailjet(
-            "ClickUp backup FAILURE",
-            f"The ClickUp backup script FAILED in production environment - {timestamp_str}"
+            f"ClickUp backup FAILURE ({manifest_status})",
+            build_notification_text(timestamp_str, rc, manifest),
         )
 
     if not mail_sent:
@@ -120,9 +168,7 @@ def run_backup_and_notify() -> int:
     return 0 if success else 1
 
 
-# Send a notification email through the Mailjet API with retry logic for
-# transient network and server errors. This helps make alert delivery more
-# reliable when short-lived external failures occur.
+# Send a notification email through the Mailjet API with retry logic.
 def send_mailjet(subject: str, text: str, *, max_retries: int = 5, timeout_s: int = 20) -> bool:
     url = "https://api.mailjet.com/v3.1/send"
 
@@ -132,8 +178,6 @@ def send_mailjet(subject: str, text: str, *, max_retries: int = 5, timeout_s: in
     to_email = os.getenv("MAIL_TO")
 
     if not all([mailjet_api_key, mailjet_secret_key, from_email, to_email]):
-        # Return False if any required Mailjet configuration is missing.
-        # The function avoids printing secrets or sensitive configuration details.
         return False
 
     payload = {
@@ -173,9 +217,7 @@ def send_mailjet(subject: str, text: str, *, max_retries: int = 5, timeout_s: in
     return False
 
 
-# Remove temporary backup artifacts created during the run, such as the ZIP
-# archive and extracted export folder. This helps keep the runtime environment
-# clean after the backup has been processed and uploaded.
+# Remove temporary backup artifacts created during the run.
 def cleanup_run_artifacts(export_dir: Path, archive_path: Path | None = None) -> None:
     try:
         if archive_path and archive_path.exists():
@@ -192,22 +234,35 @@ def cleanup_run_artifacts(export_dir: Path, archive_path: Path | None = None) ->
         print(f"error deleting folder: {e}")
 
 
-# Program entry point that runs the backup workflow, handles top-level errors,
-# and then removes the most recent exported backup artifacts from local storage.
-# This function provides a single place for normal script startup and shutdown.
-def main():
+def main() -> int:
+    rc = 1
+
     try:
-        run_backup_and_notify()
+        rc = run_backup_and_notify()
     except Exception as e:
         print(f"error: {e}")
+        rc = 1
 
-    this_dir: Path = Path(os.path.dirname(os.path.abspath(__file__)))
-    export_dir: Path = newest_folder_by_name(this_dir)
-    zip_path: Path = Path(f"{export_dir}.zip")
-    cleanup_run_artifacts(export_dir, zip_path)
-    return (0)
+    cleanup_failed = env_bool("CLEANUP_FAILED_ARTIFACTS", False)
+
+    # Clean successful runs by default. Keep failed/partial artifacts unless the
+    # environment explicitly opts into cleanup. This protects debugging evidence
+    # when the main script crashes before it can upload diagnostics.
+    if rc == 0 or cleanup_failed:
+        try:
+            this_dir = Path(__file__).resolve().parent
+            export_dir = newest_folder_by_name(this_dir)
+            zip_path = Path(f"{export_dir}.zip")
+            cleanup_run_artifacts(export_dir, zip_path)
+        except Exception as e:
+            print(f"cleanup error: {e}")
+            if rc == 0:
+                rc = 1
+    else:
+        print("Backup was not successful; keeping local artifacts for debugging.")
+
+    return rc
 
 
-# Standard Python entry point for running the script directly.
 if __name__ == "__main__":
     raise SystemExit(main())

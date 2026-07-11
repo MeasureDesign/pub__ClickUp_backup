@@ -10,6 +10,7 @@ import shutil
 import re
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 import requests
 from requests.exceptions import RequestException
 from tqdm import tqdm
@@ -30,8 +31,48 @@ if not API_TOKEN:
     print("❌ CHYBA: API token není nastaven!")
     sys.exit(1)
 
-# Prepare the authorization header used for all ClickUp API calls.
-HEADERS = {"Authorization": API_TOKEN}
+# Authorization header used only for ClickUp API calls.
+# Do not reuse this header for attachment CDN URLs.
+HEADERS = {"Authorization": API_TOKEN, "accept": "application/json"}
+
+# Attachment URLs are served from ClickUp's CDN, not from api.clickup.com.
+# Sending the ClickUp API token to the CDN currently causes 401 responses.
+ATTACHMENT_DOWNLOAD_HEADERS = {
+    "User-Agent": os.getenv("CLICKUP_BACKUP_USER_AGENT", "clickup-backup/1.0"),
+}
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+# Fail the run if too many actionable attachment failures occur. Auth failures,
+# HTML responses, private-link redirects, and size mismatches are always critical.
+# 404/410 stale attachment references are counted, but are noncritical by default.
+ATTACHMENT_FAILURE_MIN_COUNT = int(os.getenv("CLICKUP_ATTACHMENT_FAILURE_MIN_COUNT", "10"))
+ATTACHMENT_NOT_FOUND_CRITICAL = _env_bool("CLICKUP_ATTACHMENT_NOT_FOUND_CRITICAL", False)
+UPLOAD_ZIP_FOR_FAILED_RUNS = _env_bool("UPLOAD_ZIP_FOR_FAILED_RUNS", True)
+ATTACHMENT_MIN_DOWNLOAD_RATIO = float(os.getenv(
+    "CLICKUP_ATTACHMENT_MIN_DOWNLOAD_RATIO",
+    "0.80",
+))
+
+ATTACHMENT_ACTIONABLE_FAILURE_RATIO_LIMIT = float(os.getenv(
+    "CLICKUP_ATTACHMENT_ACTIONABLE_FAILURE_RATIO_LIMIT",
+    "0.30",
+))
+
+ATTACHMENT_SIZE_MISMATCH_LIMIT = int(os.getenv(
+    "CLICKUP_ATTACHMENT_SIZE_MISMATCH_LIMIT",
+    "10",
+))
+
+ATTACHMENT_SIZE_MISMATCH_RATIO_LIMIT = float(os.getenv(
+    "CLICKUP_ATTACHMENT_SIZE_MISMATCH_RATIO_LIMIT",
+    "0.01",
+))
 
 NOW = datetime.now()
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -40,16 +81,26 @@ month_prefix = f"{calendar.month_name[NOW.month]}_" if NOW.day == 1 else ""
 EXPORT_DIR = SCRIPT_DIR / f"{month_prefix}ClickUp_Backup_Complete_{NOW:%Y%m%d_%H%M%S}"
 os.makedirs(EXPORT_DIR, exist_ok=True)
 
-# If empty, all spaces will be downloaded.
-TARGET_SPACE_NAME = ""
-MAX_RETRIES = 12
+# If empty, all spaces will be downloaded. These are useful for short debug runs.
+TARGET_SPACE_NAME = os.getenv("TARGET_SPACE_NAME", "").strip()
+TARGET_SPACE_ID = os.getenv("TARGET_SPACE_ID", "").strip()
+MAX_RETRIES = int(os.getenv("CLICKUP_MAX_RETRIES", "12"))
 
 # HTTP status codes that should trigger retry behavior.
 RETRY_STATUS_CODES = [429, 500, 502, 503, 504]
 
 # Progress tracking counters used for summary reporting.
 total_tasks_processed = 0
+total_attachments_found = 0
 total_attachments_downloaded = 0
+total_attachments_failed = 0
+total_attachment_auth_failures = 0
+total_attachment_not_found = 0
+total_attachment_http_failures = 0
+total_attachment_html_responses = 0
+total_attachment_redirect_failures = 0
+total_attachment_size_mismatches = 0
+total_attachment_network_failures = 0
 total_size_mb = 0
 
 # In-memory logs used to collect successful operations and errors during the run.
@@ -420,9 +471,132 @@ def _retry_sleep_seconds(resp, attempt: int) -> int:
 # file handling, disk-space checks, and progress reporting. This function
 # is designed to make file downloads safer and less likely to leave corrupt
 # partial files behind.
-def download_attachment(url, dest_path, desc="Downloading"):
+def _attachment_failure_ratio() -> float:
+    if total_attachments_found <= 0:
+        return 0.0
+    return total_attachments_failed / total_attachments_found
+
+
+def _actionable_attachment_failures() -> int:
+    # Stale ClickUp references are common: task metadata may still contain URLs
+    # for deleted/expired files. Keep those visible in the manifest, but do not
+    # let them dominate the failure ratio unless explicitly requested.
+    actionable = (
+        total_attachment_auth_failures
+        + total_attachment_http_failures
+        + total_attachment_html_responses
+        + total_attachment_redirect_failures
+        + total_attachment_size_mismatches
+        + total_attachment_network_failures
+    )
+    if ATTACHMENT_NOT_FOUND_CRITICAL:
+        actionable += total_attachment_not_found
+    return actionable
+
+
+def _actionable_attachment_failure_ratio() -> float:
+    if total_attachments_found <= 0:
+        return 0.0
+    return _actionable_attachment_failures() / total_attachments_found
+
+
+def _record_attachment_failure(
+    kind: str,
+    url: str,
+    *,
+    status: int | None = None,
+    message: str = "",
+) -> None:
+    """Increment attachment failure counters without flooding log_errors.json."""
+    global total_attachments_failed
+    global total_attachment_auth_failures
+    global total_attachment_not_found
+    global total_attachment_http_failures
+    global total_attachment_html_responses
+    global total_attachment_redirect_failures
+    global total_attachment_size_mismatches
+    global total_attachment_network_failures
+
+    total_attachments_failed += 1
+
+    if kind == "auth":
+        total_attachment_auth_failures += 1
+    elif kind == "not_found":
+        total_attachment_not_found += 1
+    elif kind == "html":
+        total_attachment_html_responses += 1
+    elif kind == "redirect":
+        total_attachment_redirect_failures += 1
+    elif kind == "size_mismatch":
+        total_attachment_size_mismatches += 1
+    elif kind == "network":
+        total_attachment_network_failures += 1
+    else:
+        total_attachment_http_failures += 1
+
+    status_part = f" HTTP {status}" if status is not None else ""
+    message_part = f" - {message}" if message else ""
+    logging.warning(f"Attachment download failed [{kind}]{status_part}: {url}{message_part}")
+
+
+def _is_clickup_attachment_url(url: str) -> bool:
+    return urlparse(url).netloc.endswith("clickup-attachments.com")
+
+
+def _is_non_file_response(content_type: str) -> bool:
+    content_type = (content_type or "").lower()
+    return "text/html" in content_type or "text/plain" in content_type
+
+
+def _is_text_like_attachment_allowed(expected_mimetype, extension) -> bool:
+    expected_mimetype = (expected_mimetype or "").lower()
+    extension = (extension or "").lower().lstrip(".")
+
+    allowed_mimetypes = {
+        "text/plain",
+        "text/html",
+        "text/csv",
+        "application/json",
+        "application/xml",
+        "text/xml",
+        "image/svg+xml",
+    }
+
+    allowed_extensions = {
+        "txt",
+        "html",
+        "htm",
+        "csv",
+        "md",
+        "json",
+        "xml",
+        "svg",
+        "log",
+    }
+
+    return (
+        expected_mimetype in allowed_mimetypes
+        or extension in allowed_extensions
+    )
+
+# Download a single attachment file to disk with retry support, temporary
+# file handling, content validation, and progress reporting. Attachment CDN
+# downloads deliberately do not include the ClickUp API Authorization header.
+def download_attachment(
+    url,
+    dest_path,
+    desc="Downloading",
+    expected_size=None,
+    expected_mimetype=None,
+    extension=None,
+):
     # Returns a tuple containing success state and downloaded size in MB.
     global total_attachments_downloaded, total_size_mb
+
+    url = (url or "").strip()
+    if not url:
+        _record_attachment_failure("missing_url", "", message="attachment metadata has no URL")
+        return False, 0.0
 
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
 
@@ -431,10 +605,15 @@ def download_attachment(url, dest_path, desc="Downloading"):
 
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            # Many ClickUp attachment URLs are CDN or pre-signed.
-            # Keeping HEADERS usually doesn't hurt, but if you see weird 403s from S3,
-            # try headers=None here.
-            r = requests.get(url, headers=HEADERS, stream=True, timeout=(10, 60))
+            # Do not send HEADERS here. HEADERS contains ClickUp API auth and
+            # currently causes 401 responses from p.clickup-attachments.com.
+            r = requests.get(
+                url,
+                headers=ATTACHMENT_DOWNLOAD_HEADERS,
+                stream=True,
+                timeout=(10, 60),
+                allow_redirects=True,
+            )
             status = r.status_code
 
             # Handle retryable HTTP statuses.
@@ -450,31 +629,49 @@ def download_attachment(url, dest_path, desc="Downloading"):
 
             # Non-retryable cases.
             if status in (401, 403):
-                logging.warning(f"Attachment auth error {status}: {url} (skipping)")
+                _record_attachment_failure("auth", url, status=status)
                 r.close()
                 return False, 0.0
 
-            if status == 404:
-                logging.warning(f"Attachment 404: {url}")
+            if status in (404, 410):
+                _record_attachment_failure("not_found", url, status=status)
                 r.close()
                 return False, 0.0
 
-            if status == 410:
-                logging.warning(f"Attachment 410 Gone: {url}")
+            if status >= 400:
+                _record_attachment_failure("http", url, status=status)
                 r.close()
                 return False, 0.0
 
             r.raise_for_status()
 
-            total_size = int(r.headers.get("content-length", 0))
-
-            # Disk space check before writing the file.
-            if not ensure_min_free_space(EXPORT_DIR, required_mb=1024):
-                err = f"not enough space."
-                logging.error(f"Error downloading attachment {url} to {dest_path}: {err}")
-                error_log.append({"download_attachment": f"{url}: {err}"})
+            original_host = urlparse(url).netloc
+            final_host = urlparse(r.url).netloc
+            if _is_clickup_attachment_url(url) and not final_host.endswith("clickup-attachments.com"):
+                _record_attachment_failure(
+                    "redirect",
+                    url,
+                    status=status,
+                    message=f"redirected to {r.url}",
+                )
                 r.close()
                 return False, 0.0
+
+            content_type = r.headers.get("content-type", "")
+            if _is_non_file_response(content_type) and not _is_text_like_attachment_allowed(
+                expected_mimetype,
+                extension,
+            ):
+                _record_attachment_failure(
+                    "html",
+                    url,
+                    status=status,
+                    message=f"content-type={content_type}; final_url={r.url}",
+                )
+                r.close()
+                return False, 0.0
+
+            total_size = int(r.headers.get("content-length", 0))
 
             # Stream to a temporary file first.
             with open(tmp_path, "wb") as f, tqdm(
@@ -496,7 +693,27 @@ def download_attachment(url, dest_path, desc="Downloading"):
             # Atomically move the finished file into place.
             os.replace(tmp_path, dest_path)
 
-            size_mb = os.path.getsize(dest_path) / (1024 * 1024)
+            actual_size = os.path.getsize(dest_path)
+            if expected_size is not None:
+                try:
+                    expected_size_int = int(expected_size)
+                except (TypeError, ValueError):
+                    expected_size_int = 0
+
+                if expected_size_int > 0 and actual_size != expected_size_int:
+                    try:
+                        os.remove(dest_path)
+                    except Exception:
+                        pass
+                    _record_attachment_failure(
+                        "size_mismatch",
+                        url,
+                        status=status,
+                        message=f"expected {expected_size_int} bytes, got {actual_size} bytes",
+                    )
+                    return False, 0.0
+
+            size_mb = actual_size / (1024 * 1024)
             total_size_mb += size_mb
             total_attachments_downloaded += 1
 
@@ -507,7 +724,6 @@ def download_attachment(url, dest_path, desc="Downloading"):
             last_exception = e
             logging.warning(f"Network error downloading {url}: {e} ({attempt}/{MAX_RETRIES})")
 
-            # Remove partial temp file if it exists.
             try:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
@@ -521,7 +737,6 @@ def download_attachment(url, dest_path, desc="Downloading"):
         except Exception as e:
             last_exception = e
             logging.error(f"Error downloading attachment {url} to {dest_path}: {e}")
-            error_log.append({"download_attachment": f"{url}: {str(e)}"})
 
             try:
                 if os.path.exists(tmp_path):
@@ -533,7 +748,11 @@ def download_attachment(url, dest_path, desc="Downloading"):
                 time.sleep(min(2 ** min(attempt, 6), 60))
                 continue
 
-    logging.error(f"Failed to download {url} after {MAX_RETRIES} attempts: {last_exception}")
+    _record_attachment_failure(
+        "network",
+        url,
+        message=f"failed after {MAX_RETRIES} attempts: {last_exception}",
+    )
     return False, 0.0
 
 
@@ -564,7 +783,7 @@ def safe_file_write(file_path, data) -> bool:
 # and attachments, then building the backup structure for that list.
 # This function performs the main per-list export work.
 def process_list(lst, space_dir) -> dict:
-    global total_tasks_processed
+    global total_tasks_processed, total_attachments_found
 
     list_id = lst.get("id")
     list_name = sanitize_filename(lst.get("name", "Unknown"))
@@ -620,8 +839,18 @@ def process_list(lst, space_dir) -> dict:
                 if attachments_meta:
                     att_dir = os.path.join(space_dir, "attachments", str(tid))
                     for att in attachments_meta:
-                        url = att.get("url")
+                        total_attachments_found += 1
+                        url = (
+                            att.get("url")
+                            or att.get("url_w_host")
+                            or att.get("thumbnail_large")
+                        )
                         if not url:
+                            _record_attachment_failure(
+                                "missing_url",
+                                "",
+                                message=f"task_id={tid}; attachment_id={att.get('id', 'unknown')}",
+                            )
                             continue
 
                         att_id = att.get("id", "unknown")
@@ -635,7 +864,14 @@ def process_list(lst, space_dir) -> dict:
                             fname = f"{name}_{int(time.time())}{ext}"
                             dest = os.path.join(att_dir, fname)
 
-                        success, size_mb = download_attachment(url, dest, f"DL: {fname[:15]}")
+                        success, size_mb = download_attachment(
+                            url,
+                            dest,
+                            f"DL: {fname[:15]}",
+                            expected_size=att.get("size"),
+                            expected_mimetype=att.get("mimetype"),
+                            extension=att.get("extension"),
+                        )
                         rel_path = os.path.relpath(dest, space_dir)
                         att_data.append({
                             "id": att.get("id"),
@@ -695,7 +931,14 @@ def process_list(lst, space_dir) -> dict:
 
             except Exception as ex:
                 logging.error(f"Error processing task {tid}: {ex}")
-                error_log.append({"process_task": f"{tid}: {traceback.format_exc()}"})
+                error_log.append({
+                    "severity": "critical",
+                    "scope": "task",
+                    "where": "process_task",
+                    "task_id": tid,
+                    "error": str(ex),
+                    "trace": traceback.format_exc(),
+                })
 
     logging.info(f"      ✅ List '{list_name}' completed: {len(tasks)} tasks, {total_attachments_size:.2f} MB attachments")
     return list_data
@@ -738,6 +981,8 @@ def backup_space(space) -> None:
     space_id = space.get("id")
     space_name = sanitize_filename(space.get("name", "Unknown_Space"))
 
+    if TARGET_SPACE_ID and str(space_id) != TARGET_SPACE_ID:
+        return
     if TARGET_SPACE_NAME and space_name != TARGET_SPACE_NAME:
         return
 
@@ -827,7 +1072,14 @@ def backup_space(space) -> None:
         print(f"✅ Space '{space_name}' backup completed successfully")
         logging.info(f"✅ Space '{space_name}' backup completed successfully")
     else:
-        error_log.append(f"Failed to write main backup file for space: {space_name}")
+        error_log.append({
+            "severity": "critical",
+            "scope": "space",
+            "space_name": space_name,
+            "space_id": space_id,
+            "where": "write_space_backup",
+            "error": f"Failed to write main backup file for space: {space_name}",
+        })
         print(f"❌ Failed to write main backup file for space: {space_name}")
         logging.error(f"❌ Failed to write main backup file for space: {space_name}")
 
@@ -840,7 +1092,19 @@ def generate_summary_report() -> dict:
             "timestamp": datetime.now().isoformat(),
             "total_spaces_processed": len(success_log),
             "total_tasks_processed": total_tasks_processed,
+            "total_attachments_found": total_attachments_found,
             "total_attachments_downloaded": total_attachments_downloaded,
+            "total_attachments_failed": total_attachments_failed,
+            "attachment_failure_ratio": round(_attachment_failure_ratio(), 4),
+            "actionable_attachment_failures": _actionable_attachment_failures(),
+            "actionable_attachment_failure_ratio": round(_actionable_attachment_failure_ratio(), 4),
+            "attachment_auth_failures": total_attachment_auth_failures,
+            "attachment_not_found": total_attachment_not_found,
+            "attachment_http_failures": total_attachment_http_failures,
+            "attachment_html_responses": total_attachment_html_responses,
+            "attachment_redirect_failures": total_attachment_redirect_failures,
+            "attachment_size_mismatches": total_attachment_size_mismatches,
+            "attachment_network_failures": total_attachment_network_failures,
             "total_size_mb": round(total_size_mb, 2),
             "total_errors": len(error_log)
         },
@@ -967,6 +1231,125 @@ def validate_export_dir(export_dir: Path, *, skip_names: set[str] | None = None)
     return issues
 
 
+def append_attachment_health_issue_if_needed() -> None:
+    """Add a critical error only when attachment failures suggest systemic backup breakage."""
+    if total_attachments_found <= 0:
+        return
+
+    download_ratio = total_attachments_downloaded / total_attachments_found
+
+    actionable_failures = (
+        total_attachment_auth_failures
+        + total_attachment_http_failures
+        + total_attachment_html_responses
+        + total_attachment_redirect_failures
+        + total_attachment_size_mismatches
+        + total_attachment_network_failures
+    )
+
+    actionable_failure_ratio = actionable_failures / total_attachments_found
+
+    size_mismatch_ratio = total_attachment_size_mismatches / total_attachments_found
+
+    critical_reasons: list[str] = []
+    warning_reasons: list[str] = []
+
+    # Systemic failure: we found attachments but downloaded none.
+    if total_attachments_downloaded == 0:
+        critical_reasons.append(
+            "zero attachments downloaded despite attachments being found"
+        )
+
+    # Systemic failure: too few attachments downloaded overall.
+    if download_ratio < ATTACHMENT_MIN_DOWNLOAD_RATIO:
+        critical_reasons.append(
+            f"attachment download ratio {download_ratio:.2%} is below "
+            f"minimum {ATTACHMENT_MIN_DOWNLOAD_RATIO:.2%}"
+        )
+
+    # Systemic failure: too many actionable failures.
+    if (
+        actionable_failures >= ATTACHMENT_FAILURE_MIN_COUNT
+        and actionable_failure_ratio > ATTACHMENT_ACTIONABLE_FAILURE_RATIO_LIMIT
+    ):
+        critical_reasons.append(
+            f"actionable attachment failure ratio {actionable_failure_ratio:.2%} exceeds "
+            f"limit {ATTACHMENT_ACTIONABLE_FAILURE_RATIO_LIMIT:.2%}"
+        )
+
+    # Integrity failure: too many size mismatches.
+    if (
+        total_attachment_size_mismatches > ATTACHMENT_SIZE_MISMATCH_LIMIT
+        or size_mismatch_ratio > ATTACHMENT_SIZE_MISMATCH_RATIO_LIMIT
+    ):
+        critical_reasons.append(
+            f"{total_attachment_size_mismatches} size mismatch(es), "
+            f"ratio {size_mismatch_ratio:.2%}"
+        )
+
+    # Warnings: visible in logs/manifest, but not backup-failing by themselves.
+    if total_attachment_auth_failures > 0:
+        warning_reasons.append(f"{total_attachment_auth_failures} auth failure(s)")
+    if total_attachment_html_responses > 0:
+        warning_reasons.append(f"{total_attachment_html_responses} HTML/text response(s)")
+    if total_attachment_redirect_failures > 0:
+        warning_reasons.append(f"{total_attachment_redirect_failures} private/auth redirect(s)")
+    if total_attachment_size_mismatches > 0:
+        warning_reasons.append(f"{total_attachment_size_mismatches} size mismatch(es)")
+    if total_attachment_not_found > 0:
+        warning_reasons.append(f"{total_attachment_not_found} not found/gone attachment(s)")
+    if total_attachment_network_failures > 0:
+        warning_reasons.append(f"{total_attachment_network_failures} network failure(s)")
+
+    # Avoid duplicates if called more than once.
+    for existing in error_log:
+        if isinstance(existing, dict) and existing.get("where") == "attachment_integrity":
+            return
+
+    if critical_reasons:
+        error_log.append({
+            "severity": "critical",
+            "scope": "global",
+            "where": "attachment_integrity",
+            "error": "; ".join(critical_reasons),
+            "warnings": "; ".join(warning_reasons),
+            "attachments_found": total_attachments_found,
+            "attachments_downloaded": total_attachments_downloaded,
+            "attachments_failed": total_attachments_failed,
+            "attachment_download_ratio": download_ratio,
+            "attachment_failure_ratio": _attachment_failure_ratio(),
+            "actionable_attachment_failures": actionable_failures,
+            "actionable_attachment_failure_ratio": actionable_failure_ratio,
+            "attachment_auth_failures": total_attachment_auth_failures,
+            "attachment_not_found": total_attachment_not_found,
+            "attachment_http_failures": total_attachment_http_failures,
+            "attachment_html_responses": total_attachment_html_responses,
+            "attachment_redirect_failures": total_attachment_redirect_failures,
+            "attachment_size_mismatches": total_attachment_size_mismatches,
+            "attachment_network_failures": total_attachment_network_failures,
+        })
+    elif warning_reasons:
+        error_log.append({
+            "severity": "noncritical",
+            "scope": "global",
+            "where": "attachment_integrity",
+            "error": "; ".join(warning_reasons),
+            "attachments_found": total_attachments_found,
+            "attachments_downloaded": total_attachments_downloaded,
+            "attachments_failed": total_attachments_failed,
+            "attachment_download_ratio": download_ratio,
+            "attachment_failure_ratio": _attachment_failure_ratio(),
+            "actionable_attachment_failures": actionable_failures,
+            "actionable_attachment_failure_ratio": actionable_failure_ratio,
+            "attachment_auth_failures": total_attachment_auth_failures,
+            "attachment_not_found": total_attachment_not_found,
+            "attachment_http_failures": total_attachment_http_failures,
+            "attachment_html_responses": total_attachment_html_responses,
+            "attachment_redirect_failures": total_attachment_redirect_failures,
+            "attachment_size_mismatches": total_attachment_size_mismatches,
+            "attachment_network_failures": total_attachment_network_failures,
+        })
+
 # Create a ZIP archive from the given source directory.
 # This is used to package the final backup into a single uploadable artifact.
 def make_zip_from_dir(source_dir: str) -> Path:
@@ -981,12 +1364,15 @@ def make_zip_from_dir(source_dir: str) -> Path:
 def upload_file(bucket_name: str, local_path: str, remote_path: str) -> None:
     try:
         client = storage.Client(project=os.getenv("GCLOUD_PROJECT"))
-        bucket = client.bucket(os.getenv("BUCKET_NAME"))
+        bucket = client.bucket(bucket_name)
         blob = bucket.blob(remote_path)
         blob.upload_from_filename(local_path)
-        logging.info(f"Successfully uploaded file to GCLOUD BUCKET: {bucket_name}")
+        logging.info(f"Successfully uploaded {local_path} to gs://{bucket_name}/{remote_path}")
     except Exception as e:
-        logging.error(f"Error uploading file to gcloud bucket: {bucket_name}, error: {e}")
+        logging.error(
+            f"Error uploading {local_path} to gs://{bucket_name}/{remote_path}: {e}"
+        )
+        raise
 
 
 # Describe one uploaded backup run in Google Cloud Storage.
@@ -1178,6 +1564,24 @@ def run_backup():
 
     logging.info("🚀 Starting ClickUp backup process")
     logging.info(f"📁 Export directory: {os.path.abspath(EXPORT_DIR)}")
+    logging.info(
+        "Attachment policy: min_download_ratio=%s, actionable_failure_ratio_limit=%s, "
+        "failure_min_count=%s, size_mismatch_limit=%s, size_mismatch_ratio_limit=%s, "
+        "not_found_critical=%s, upload_zip_for_failed_runs=%s",
+        ATTACHMENT_MIN_DOWNLOAD_RATIO,
+        ATTACHMENT_ACTIONABLE_FAILURE_RATIO_LIMIT,
+        ATTACHMENT_FAILURE_MIN_COUNT,
+        ATTACHMENT_SIZE_MISMATCH_LIMIT,
+        ATTACHMENT_SIZE_MISMATCH_RATIO_LIMIT,
+        ATTACHMENT_NOT_FOUND_CRITICAL,
+        UPLOAD_ZIP_FOR_FAILED_RUNS,
+    )
+    if TARGET_SPACE_ID or TARGET_SPACE_NAME:
+        logging.info(
+            "Debug scope active: TARGET_SPACE_ID=%r TARGET_SPACE_NAME=%r",
+            TARGET_SPACE_ID,
+            TARGET_SPACE_NAME,
+        )
 
     # Disk space check.
     if not ensure_min_free_space(EXPORT_DIR, required_mb=1024):
@@ -1187,10 +1591,15 @@ def run_backup():
 
     # Get the list of spaces.
     spaces = get_spaces()
+    if TARGET_SPACE_ID:
+        spaces = [space for space in spaces if str(space.get("id")) == TARGET_SPACE_ID]
+    if TARGET_SPACE_NAME:
+        spaces = [space for space in spaces if sanitize_filename(space.get("name", "Unknown_Space")) == TARGET_SPACE_NAME]
+
     if not spaces:
         print("❌ No spaces found or failed to fetch spaces!")
         logging.error("❌ No spaces found or failed to fetch spaces!")
-        return
+        return 1
 
     print(f"\n📊 BACKUP PLAN:")
     print(f"   📂 Spaces to backup: {len(spaces)}")
@@ -1225,6 +1634,9 @@ def run_backup():
     end_time = time.time()
     duration = end_time - start_time
 
+    # Convert attachment health into one critical summary error if needed.
+    append_attachment_health_issue_if_needed()
+
     # Make summary report.
     summary = generate_summary_report()
 
@@ -1233,7 +1645,8 @@ def run_backup():
     print(f"📊 Statistics:")
     print(f"   ✅ Spaces: {len(success_log)}")
     print(f"   📋 Tasks: {total_tasks_processed}")
-    print(f"   📎 Attachments: {total_attachments_downloaded}")
+    print(f"   📎 Attachments: {total_attachments_downloaded}/{total_attachments_found} downloaded")
+    print(f"   📎 Attachment failures: {total_attachments_failed} ({_attachment_failure_ratio():.2%})")
     print(f"   💾 Total size: {total_size_mb:.1f} MB")
     print(f"   ❌ Errors: {len(error_log)}")
     print(f"📁 Data saved to: {os.path.abspath(EXPORT_DIR)}")
@@ -1241,7 +1654,14 @@ def run_backup():
 
     logging.info("✅ Backup process completed!")
     logging.info(f"📊 Duration: {duration/60:.1f} minutes")
-    logging.info(f"📊 Stats: {len(success_log)} spaces, {total_tasks_processed} tasks, {total_attachments_downloaded} attachments")
+    logging.info(
+        f"📊 Stats: {len(success_log)} spaces, {total_tasks_processed} tasks, "
+        f"{total_attachments_downloaded}/{total_attachments_found} attachments downloaded"
+    )
+
+    export_dir = Path(EXPORT_DIR)
+    log_success_path = export_dir / "log_success.txt"
+    log_errors_path = export_dir / "log_errors.json"
 
     if error_log:
         print(f"⚠️  There were {len(error_log)} errors. Check {log_errors_path} for details.")
@@ -1254,10 +1674,6 @@ def run_backup():
     # Finalization stage:
     # decide final status, validate output, write log artifacts, and apply retention.
 
-    export_dir = Path(EXPORT_DIR)
-    log_success_path = export_dir / "log_success.txt"
-    log_errors_path = export_dir / "log_errors.json"
-
     spaces_planned = len(spaces)
 
     # This is only correct if success_log contains one entry per successful space.
@@ -1267,7 +1683,11 @@ def run_backup():
     # Count total, critical, and noncritical errors for reporting and status decisions.
     def compute_counts() -> tuple[int, int, int]:
         errors_total = len(error_log)
-        critical = sum(1 for e in error_log if e.get("severity") == "critical")
+        critical = sum(
+            1
+            for e in error_log
+            if isinstance(e, dict) and e.get("severity") == "critical"
+        )
         noncritical = errors_total - critical
         return errors_total, critical, noncritical
 
@@ -1324,7 +1744,31 @@ def run_backup():
         "spaces_failed": spaces_failed,
 
         "tasks": total_tasks_processed,
+        "attachments_found": total_attachments_found,
         "attachments_downloaded": total_attachments_downloaded,
+        "attachments_failed": total_attachments_failed,
+        "attachment_failure_ratio": _attachment_failure_ratio(),
+        "actionable_attachment_failures": _actionable_attachment_failures(),
+        "actionable_attachment_failure_ratio": _actionable_attachment_failure_ratio(),
+        "attachment_auth_failures": total_attachment_auth_failures,
+        "attachment_not_found": total_attachment_not_found,
+        "attachment_http_failures": total_attachment_http_failures,
+        "attachment_html_responses": total_attachment_html_responses,
+        "attachment_redirect_failures": total_attachment_redirect_failures,
+        "attachment_size_mismatches": total_attachment_size_mismatches,
+        "attachment_network_failures": total_attachment_network_failures,
+        "attachment_min_download_ratio": ATTACHMENT_MIN_DOWNLOAD_RATIO,
+        "attachment_actionable_failure_ratio_limit": ATTACHMENT_ACTIONABLE_FAILURE_RATIO_LIMIT,
+        "attachment_size_mismatch_limit": ATTACHMENT_SIZE_MISMATCH_LIMIT,
+        "attachment_size_mismatch_ratio_limit": ATTACHMENT_SIZE_MISMATCH_RATIO_LIMIT,
+        "attachment_download_ratio": (
+            total_attachments_downloaded / total_attachments_found
+            if total_attachments_found > 0
+            else 0.0
+        ),
+        "attachment_failure_min_count": ATTACHMENT_FAILURE_MIN_COUNT,
+        "attachment_not_found_critical": ATTACHMENT_NOT_FOUND_CRITICAL,
+        "upload_zip_for_failed_runs": UPLOAD_ZIP_FOR_FAILED_RUNS,
         "total_size_mb": total_size_mb,
 
         "errors_total": errors_total,
@@ -1341,30 +1785,91 @@ def run_backup():
 
     # Zip the whole backup directory for upload.
     zip_path: Path = make_zip_from_dir(export_dir)
+
+    bucket_name: str | None = os.getenv("BUCKET_NAME")
+    project_id: str | None = os.getenv("GCLOUD_PROJECT")
+
+    if not bucket_name:
+        logging.error("BUCKET_NAME is not set; cannot upload backup artifacts.")
+        error_log.append({
+            "severity": "critical",
+            "scope": "global",
+            "where": "upload",
+            "error": "BUCKET_NAME is not set",
+        })
+        atomic_write_json(log_errors_path, error_log)
+        return 1
+
+    # Normal successful backups go to daily/monthly.
+    # Failed or partial backups go to separate diagnostic prefixes.
     if run_status == "SUCCESS":
-        # On successful runs, upload the ZIP and manifest to the GCS bucket,
-        # then apply GCS retention rules.
+        remote_root = "monthly" if NOW.day == 1 else "daily"
+    elif run_status == "PARTIAL":
+        remote_root = "partial"
+    else:
+        remote_root = "failed"
 
-        bucket_name: str = os.getenv("BUCKET_NAME")
-        local_path_upload: str = zip_path
-        remote_path_upload_prefix: str = f"monthly" if NOW.day == 1 else "daily"
-        remote_path_upload: str = f"{remote_path_upload_prefix}/ClickUp_Backup_Complete_{NOW:%Y%m%d_%H%M%S}/backup.zip"
+    run_folder_name = f"ClickUp_Backup_Complete_{NOW:%Y%m%d_%H%M%S}"
+    current_run_prefix = f"{remote_root}/{run_folder_name}/"
 
-        manifest_path: str = f"{export_dir}/manifest.json"
-        upload_file(bucket_name, manifest_path, f"{remote_path_upload_prefix}/ClickUp_Backup_Complete_{NOW:%Y%m%d_%H%M%S}/manifest.json")
-        upload_file(bucket_name, local_path_upload, remote_path_upload)
+    manifest_path = export_dir / "manifest.json"
+    summary_path = export_dir / "backup_summary.json"
 
-        current_run_prefix: str = remote_path_upload_prefix
+    # Always upload diagnostics, regardless of run_status.
+    upload_file(
+        bucket_name,
+        str(manifest_path),
+        f"{current_run_prefix}manifest.json",
+    )
+
+    upload_file(
+        bucket_name,
+        str(log_errors_path),
+        f"{current_run_prefix}log_errors.json",
+    )
+
+    if summary_path.exists():
+        upload_file(
+            bucket_name,
+            str(summary_path),
+            f"{current_run_prefix}backup_summary.json",
+        )
+
+    # Upload ZIP for successful runs, and optionally for failed/partial diagnostic runs.
+    # Diagnostics are always uploaded above; the ZIP can be disabled for failed runs
+    # if you want to avoid paying for large partial uploads while debugging.
+    if run_status == "SUCCESS" or UPLOAD_ZIP_FOR_FAILED_RUNS:
+        upload_file(
+            bucket_name,
+            str(zip_path),
+            f"{current_run_prefix}backup.zip",
+        )
+    else:
+        logging.info(
+            "Skipped ZIP upload for diagnostic run_status=%s because "
+            "UPLOAD_ZIP_FOR_FAILED_RUNS=false",
+            run_status,
+        )
+
+    logging.info(
+        f"Uploaded backup artifacts to gs://{bucket_name}/{current_run_prefix} "
+        f"(run_status={run_status})"
+    )
+
+    # Only apply normal retention to successful daily/monthly backups.
+    if run_status == "SUCCESS":
         enforce_retention_gcs(
             bucket_name=bucket_name,
-            project_id=os.getenv("GCLOUD_PROJECT"),
+            project_id=project_id,
             current_run_prefix=current_run_prefix,
             keep_success=3,
             keep_non_success=2,
             dry_run=False,
         )
     else:
-        logging.info(f"Retention: skipped (run_status={run_status})")
+        logging.info(f"Retention: skipped for diagnostic run_status={run_status}")
+
+    return 0 if run_status == "SUCCESS" else 1
 
 
 # Program entry wrapper.
@@ -1372,11 +1877,10 @@ def run_backup():
 # unexpected top-level failures are recorded in the log.
 def main():
     try:
-        run_backup()
-        return (0)
+        return run_backup()
     except Exception:
         logging.exception("Critical error")
-        return (1)
+        return 1
 
 
 # Standard Python entry point.
