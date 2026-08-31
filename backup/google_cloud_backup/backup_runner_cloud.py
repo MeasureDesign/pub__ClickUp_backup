@@ -94,35 +94,39 @@ def build_notification_text(timestamp_str: str, rc: int, manifest: dict | None) 
     return "\n".join(lines)
 
 
-# Run the backup script as a subprocess, collect its output, evaluate whether
-# the run succeeded, and send a notification email about the result.
 def run_backup_and_notify() -> int:
     this_dir = Path(__file__).resolve().parent
     backup_script_path = this_dir / "backup_cloud.py"
 
     if not backup_script_path.exists():
-        print(f"Backup script not found: {backup_script_path}")
+        print(
+            f"Backup script not found: {backup_script_path}",
+            flush=True,
+        )
         return 1
 
-    p = subprocess.Popen(
-        [sys.executable, str(backup_script_path)],
+    process = subprocess.Popen(
+        [sys.executable, "-u", str(backup_script_path)],
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
+        bufsize=1,
     )
 
-    print(f"Started backup, PID={p.pid}")
+    print(f"Started backup, PID={process.pid}", flush=True)
 
-    stdout, stderr = p.communicate()
-    rc = p.returncode
+    assert process.stdout is not None
 
-    if stdout:
-        print("=== backup stdout ===")
-        print(stdout)
+    # Forward the child process output to Cloud Logging immediately.
+    for line in process.stdout:
+        print(line, end="", flush=True)
 
-    if stderr:
-        print("=== backup stderr ===")
-        print(stderr)
+    rc = process.wait()
+
+    print(
+        f"Backup process finished with exit code {rc}.",
+        flush=True,
+    )
 
     manifest = None
     manifest_status = "NO_MANIFEST"
@@ -130,27 +134,39 @@ def run_backup_and_notify() -> int:
     try:
         newest_folder = newest_folder_by_name(this_dir)
     except FileNotFoundError:
-        print("Backup folder not found.")
+        print("Backup folder not found.", flush=True)
         newest_folder = None
 
     if newest_folder is not None:
         manifest_path = newest_folder / "manifest.json"
+
         if manifest_path.exists():
             try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                manifest_status = str(manifest.get("run_status", "UNKNOWN"))
-            except json.JSONDecodeError:
-                print(f"Invalid manifest JSON: {manifest_path}")
+                manifest = json.loads(
+                    manifest_path.read_text(encoding="utf-8")
+                )
+                manifest_status = str(
+                    manifest.get("run_status", "UNKNOWN")
+                )
+            except (OSError, json.JSONDecodeError) as exc:
+                print(
+                    f"Could not read manifest {manifest_path}: {exc}",
+                    flush=True,
+                )
                 manifest_status = "INVALID_MANIFEST"
         else:
-            print(f"Manifest not found: {manifest_path}")
+            print(
+                f"Manifest not found: {manifest_path}",
+                flush=True,
+            )
 
     success = rc == 0 and manifest_status == "SUCCESS"
 
-    timestamp_str = datetime.now().strftime('%d/%m/%Y %H:%M:%S')
+    timestamp_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     send_success_emails = env_bool("SEND_SUCCESS_EMAILS", False)
 
     mail_sent = True
+
     if success and send_success_emails:
         mail_sent = send_mailjet(
             "ClickUp backup SUCCESS",
@@ -163,10 +179,12 @@ def run_backup_and_notify() -> int:
         )
 
     if not mail_sent:
-        print("Warning: notification email failed to send.")
+        print(
+            "Warning: notification email failed to send.",
+            flush=True,
+        )
 
     return 0 if success else 1
-
 
 # Send a notification email through the Mailjet API with retry logic.
 def send_mailjet(subject: str, text: str, *, max_retries: int = 5, timeout_s: int = 20) -> bool:
