@@ -86,6 +86,44 @@ TARGET_SPACE_NAME = os.getenv("TARGET_SPACE_NAME", "").strip()
 TARGET_SPACE_ID = os.getenv("TARGET_SPACE_ID", "").strip()
 MAX_RETRIES = int(os.getenv("CLICKUP_MAX_RETRIES", "12"))
 
+# Network and pagination safety limits. A connect timeout limits how long the
+# client waits to establish a connection. A read timeout limits how long it
+# waits between bytes received from the server; it is not a total download
+# duration limit, so large attachments can still complete normally.
+HTTP_CONNECT_TIMEOUT_SECONDS = float(os.getenv(
+    "CLICKUP_HTTP_CONNECT_TIMEOUT_SECONDS",
+    "10",
+))
+HTTP_READ_TIMEOUT_SECONDS = float(os.getenv(
+    "CLICKUP_HTTP_READ_TIMEOUT_SECONDS",
+    "60",
+))
+ATTACHMENT_READ_TIMEOUT_SECONDS = float(os.getenv(
+    "CLICKUP_ATTACHMENT_READ_TIMEOUT_SECONDS",
+    "60",
+))
+MAX_RETRY_SLEEP_SECONDS = int(os.getenv(
+    "CLICKUP_MAX_RETRY_SLEEP_SECONDS",
+    "120",
+))
+MAX_PAGINATION_PAGES = int(os.getenv(
+    "CLICKUP_MAX_PAGINATION_PAGES",
+    "10000",
+))
+GCS_OPERATION_TIMEOUT_SECONDS = float(os.getenv(
+    "GCS_OPERATION_TIMEOUT_SECONDS",
+    "300",
+))
+
+API_TIMEOUT = (
+    HTTP_CONNECT_TIMEOUT_SECONDS,
+    HTTP_READ_TIMEOUT_SECONDS,
+)
+ATTACHMENT_TIMEOUT = (
+    HTTP_CONNECT_TIMEOUT_SECONDS,
+    ATTACHMENT_READ_TIMEOUT_SECONDS,
+)
+
 # HTTP status codes that should trigger retry behavior.
 RETRY_STATUS_CODES = [429, 500, 502, 503, 504]
 
@@ -106,6 +144,27 @@ total_size_mb = 0
 # In-memory logs used to collect successful operations and errors during the run.
 success_log = []
 error_log = []
+
+
+def _url_for_log(url: str) -> str:
+    """Return a useful URL identifier without query strings or fragments."""
+    parsed = urlparse(url or "")
+    return parsed._replace(query="", fragment="").geturl()
+
+
+def _params_for_log(params) -> str:
+    """Serialize request parameters consistently for operation logs."""
+    if not params:
+        return "{}"
+    try:
+        return json.dumps(params, sort_keys=True, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return repr(params)
+
+
+def _bounded_retry_sleep(seconds: int | float) -> int:
+    """Prevent malformed server retry headers from sleeping indefinitely."""
+    return max(1, min(int(seconds), MAX_RETRY_SLEEP_SECONDS))
 
 
 # Sanitize file and directory names so they can be safely created on disk.
@@ -182,53 +241,139 @@ def ensure_min_free_space(path: Path, required_mb: int = 1024) -> bool:
 # Perform a GET request with retry behavior for rate limiting and temporary
 # server-side failures. This centralizes resilient API access so the rest
 # of the backup logic can rely on a safer request helper.
-def safe_get(url, params=None) -> object:
-    # Safe GET with retry logic for rate limiting.
-    last_exception = None
+def safe_get(url, params=None, *, operation: str = "clickup_api_get") -> requests.Response:
+    """Perform a bounded, fully logged ClickUp API GET request."""
+    last_exception: RequestException | None = None
+    log_url = _url_for_log(url)
+    params_log = _params_for_log(params)
 
     for attempt in range(1, MAX_RETRIES + 1):
+        started = time.monotonic()
+        logging.info(
+            "HTTP GET start operation=%s attempt=%d/%d url=%s params=%s "
+            "connect_timeout=%.1fs read_timeout=%.1fs",
+            operation,
+            attempt,
+            MAX_RETRIES,
+            log_url,
+            params_log,
+            HTTP_CONNECT_TIMEOUT_SECONDS,
+            HTTP_READ_TIMEOUT_SECONDS,
+        )
+
         try:
-            resp = requests.get(url, headers=HEADERS, params=params, timeout=30)
+            resp = requests.get(
+                url,
+                headers=HEADERS,
+                params=params,
+                timeout=API_TIMEOUT,
+            )
+            elapsed = time.monotonic() - started
+            logging.info(
+                "HTTP GET response operation=%s attempt=%d/%d status=%d "
+                "elapsed=%.2fs url=%s",
+                operation,
+                attempt,
+                MAX_RETRIES,
+                resp.status_code,
+                elapsed,
+                log_url,
+            )
 
-            # Retry for rate-limit and server errors.
-            if resp.status_code in RETRY_STATUS_CODES:
-                retry_in_seconds = (60 - datetime.now().second) + 1
-                retry_after = int(resp.headers.get("Retry-After", retry_in_seconds))
-
-                limit_remaining = resp.headers.get("X-RateLimit-Remaining")
-                reset_ts = resp.headers.get("X-RateLimit-Reset")
-                if resp.status_code == 429 or (limit_remaining is not None and int(limit_remaining) <= 0):
-                    if reset_ts:
-                        sleep_s = max(1, int(reset_ts) - int(time.time()) + 1)
-                    else:
-                        sleep_s = int(resp.headers.get("Retry-After", 5))
-                    logging.warning(f"Rate limit: sleeping {sleep_s}s")
-                    time.sleep(sleep_s)
-                    continue
-                else:
-                    logging.warning(f"Server error {resp.status_code}, retrying in {retry_after}s ({attempt}/{MAX_RETRIES})")
-
-                if attempt < MAX_RETRIES:
-                    time.sleep(retry_after)
-                    continue
-
-            # 404 is considered acceptable and returned to the caller for handling.
+            # A missing object is an expected result for some discovery calls.
             if resp.status_code == 404:
-                logging.debug(f"404 Not Found: {url}")
                 return resp
+
+            if resp.status_code in RETRY_STATUS_CODES:
+                if attempt >= MAX_RETRIES:
+                    resp.raise_for_status()
+
+                if resp.status_code == 429:
+                    reset_ts = resp.headers.get("X-RateLimit-Reset")
+                    if reset_ts:
+                        try:
+                            requested_sleep = int(reset_ts) - int(time.time()) + 1
+                        except ValueError:
+                            requested_sleep = 5
+                    else:
+                        try:
+                            requested_sleep = int(float(resp.headers.get("Retry-After", "5")))
+                        except ValueError:
+                            requested_sleep = 5
+                else:
+                    try:
+                        requested_sleep = int(float(resp.headers.get(
+                            "Retry-After",
+                            str(min(2 ** attempt, 60)),
+                        )))
+                    except ValueError:
+                        requested_sleep = min(2 ** attempt, 60)
+
+                sleep_s = _bounded_retry_sleep(requested_sleep)
+                logging.warning(
+                    "HTTP GET retry operation=%s status=%d sleep=%ds "
+                    "attempt=%d/%d url=%s",
+                    operation,
+                    resp.status_code,
+                    sleep_s,
+                    attempt,
+                    MAX_RETRIES,
+                    log_url,
+                )
+                resp.close()
+                time.sleep(sleep_s)
+                continue
 
             resp.raise_for_status()
             return resp
 
-        except RequestException as e:
-            last_exception = e
-            logging.error(f"Network error for {url}: {e} (attempt {attempt}/{MAX_RETRIES})")
-            if attempt < MAX_RETRIES:
-                time.sleep(min(2 ** attempt, 30))  # Exponential backoff.
-                continue
+        except RequestException as exc:
+            last_exception = exc
+            elapsed = time.monotonic() - started
+            response_status = (
+                exc.response.status_code
+                if exc.response is not None
+                else None
+            )
+            logging.warning(
+                "HTTP GET exception operation=%s attempt=%d/%d status=%s "
+                "elapsed=%.2fs url=%s error=%s",
+                operation,
+                attempt,
+                MAX_RETRIES,
+                response_status,
+                elapsed,
+                log_url,
+                exc,
+            )
 
-    logging.error(f"Failed to fetch {url} after {MAX_RETRIES} attempts")
-    raise last_exception
+            # Do not spend minutes retrying permanent client errors such as
+            # 400, 401, or 403. Connection failures have no response status
+            # and remain retryable.
+            if (
+                response_status is not None
+                and response_status not in RETRY_STATUS_CODES
+            ):
+                raise
+
+            if attempt < MAX_RETRIES:
+                sleep_s = _bounded_retry_sleep(min(2 ** attempt, 30))
+                logging.info(
+                    "HTTP GET retrying operation=%s sleep=%ds url=%s",
+                    operation,
+                    sleep_s,
+                    log_url,
+                )
+                time.sleep(sleep_s)
+
+    message = (
+        f"HTTP GET failed operation={operation} url={log_url} "
+        f"after {MAX_RETRIES} attempts"
+    )
+    logging.error(message)
+    if last_exception is not None:
+        raise last_exception
+    raise RuntimeError(message)
 
 
 # Retrieve all ClickUp spaces across all teams accessible to the API token.
@@ -238,7 +383,10 @@ def get_spaces() -> list:
     # Get all spaces with detailed info.
     try:
         print("🔍 Získávám seznam všech teamů a spaces...")
-        r = safe_get("https://api.clickup.com/api/v2/team")
+        r = safe_get(
+            "https://api.clickup.com/api/v2/team",
+            operation="list_teams",
+        )
         teams = r.json().get("teams", [])
         spaces = []
 
@@ -250,7 +398,10 @@ def get_spaces() -> list:
                 team_id = team['id']
                 print(f"  🏢 Team: {team_name} (ID: {team_id})")
 
-                r2 = safe_get(f"https://api.clickup.com/api/v2/team/{team_id}/space")
+                r2 = safe_get(
+                    f"https://api.clickup.com/api/v2/team/{team_id}/space",
+                    operation=f"list_spaces team_id={team_id}",
+                )
                 team_spaces = r2.json().get("spaces", [])
 
                 print(f"    📂 Spaces v tomto teamu ({len(team_spaces)}):")
@@ -293,6 +444,7 @@ def get_folders(space_id) -> list:
         r = safe_get(
             f"https://api.clickup.com/api/v2/space/{space_id}/folder",
             params={"archived": archived},
+            operation=f"list_folders space_id={space_id} archived={archived}",
         )
         if r.status_code == 404:
             continue
@@ -308,6 +460,7 @@ def get_lists_from_folder(folder_id) -> list:
         r = safe_get(
             f"https://api.clickup.com/api/v2/folder/{folder_id}/list",
             params={"archived": archived},
+            operation=f"list_folder_lists folder_id={folder_id} archived={archived}",
         )
         if r.status_code == 404:
             continue
@@ -324,6 +477,7 @@ def get_lists_from_space(space_id) -> list:
         r = safe_get(
             f"https://api.clickup.com/api/v2/space/{space_id}/list",
             params={"archived": archived},
+            operation=f"list_root_lists space_id={space_id} archived={archived}",
         )
         if r.status_code == 404:
             continue
@@ -336,7 +490,10 @@ def get_lists_from_space(space_id) -> list:
 # needed for a more complete backup export.
 def get_list_details(list_id) -> object:
     try:
-        r = safe_get(f"https://api.clickup.com/api/v2/list/{list_id}")
+        r = safe_get(
+            f"https://api.clickup.com/api/v2/list/{list_id}",
+            operation=f"get_list_details list_id={list_id}",
+        )
         if r.status_code == 404:
             return None
         return r.json()
@@ -350,14 +507,22 @@ def get_list_details(list_id) -> object:
 # and non-archived tasks. The results are deduplicated by task ID so tasks
 # are not processed twice.
 def get_tasks(list_id) -> list:
-    # Get all tasks from a list with pagination info (25 objects per response).
+    # Get all tasks from a list with pagination protection.
     tasks_by_id = {}
 
     # Progress bar.
     with tqdm(desc="Loading tasks", unit="tasks", leave=False) as pbar:
         for archived in ("false", "true"):
             page = 0
+            seen_page_signatures: set[tuple[str, ...]] = set()
+
             while True:
+                if page >= MAX_PAGINATION_PAGES:
+                    raise RuntimeError(
+                        f"Task pagination exceeded {MAX_PAGINATION_PAGES} pages "
+                        f"for list_id={list_id}, archived={archived}"
+                    )
+
                 params = {
                     "page": page,
                     "subtasks": "true",
@@ -365,19 +530,74 @@ def get_tasks(list_id) -> list:
                     "include_timl": "true",
                     "archived": archived,
                 }
-                r = safe_get(f"https://api.clickup.com/api/v2/list/{list_id}/task", params=params)
+                logging.info(
+                    "Task page start list_id=%s archived=%s page=%d",
+                    list_id,
+                    archived,
+                    page,
+                )
+                r = safe_get(
+                    f"https://api.clickup.com/api/v2/list/{list_id}/task",
+                    params=params,
+                    operation=(
+                        f"list_tasks list_id={list_id} archived={archived} page={page}"
+                    ),
+                )
                 if r.status_code == 404:
+                    logging.info(
+                        "Task pagination finished list_id=%s archived=%s page=%d reason=404",
+                        list_id,
+                        archived,
+                        page,
+                    )
                     break
 
                 batch = r.json().get("tasks", [])
                 if not batch:
+                    logging.info(
+                        "Task pagination finished list_id=%s archived=%s page=%d reason=empty",
+                        list_id,
+                        archived,
+                        page,
+                    )
                     break
 
+                page_signature = tuple(str(t.get("id", "")) for t in batch)
+                if not any(page_signature):
+                    raise RuntimeError(
+                        f"Task page contained no usable task IDs for "
+                        f"list_id={list_id}, archived={archived}, page={page}"
+                    )
+                if page_signature in seen_page_signatures:
+                    raise RuntimeError(
+                        f"Repeated task page detected for list_id={list_id}, "
+                        f"archived={archived}, page={page}, "
+                        f"first_task_id={page_signature[0]}, "
+                        f"last_task_id={page_signature[-1]}"
+                    )
+                seen_page_signatures.add(page_signature)
+
+                new_tasks = 0
                 for t in batch:
                     tid = t.get("id")
                     if tid:
+                        if tid not in tasks_by_id:
+                            new_tasks += 1
                         tasks_by_id[tid] = t
+
+                pbar.update(new_tasks)
+                logging.info(
+                    "Task page complete list_id=%s archived=%s page=%d "
+                    "batch_count=%d new_unique_tasks=%d total_unique_tasks=%d",
+                    list_id,
+                    archived,
+                    page,
+                    len(batch),
+                    new_tasks,
+                    len(tasks_by_id),
+                )
                 page += 1
+
     return list(tasks_by_id.values())
 
 
@@ -387,17 +607,81 @@ def get_tasks(list_id) -> list:
 def get_comments(task_id) -> list:
     all_comments = []
     params = None
+    page = 0
+    seen_request_cursors: set[tuple[str, str] | None] = set()
+    seen_page_signatures: set[tuple[str, ...]] = set()
 
     while True:
-        r = safe_get(f"https://api.clickup.com/api/v2/task/{task_id}/comment", params=params)
+        if page >= MAX_PAGINATION_PAGES:
+            raise RuntimeError(
+                f"Comment pagination exceeded {MAX_PAGINATION_PAGES} pages "
+                f"for task_id={task_id}"
+            )
+
+        request_cursor = None
+        if params is not None:
+            request_cursor = (
+                str(params.get("start_id", "")),
+                str(params.get("start", "")),
+            )
+        if request_cursor in seen_request_cursors:
+            raise RuntimeError(
+                f"Repeated comment cursor detected for task_id={task_id}, "
+                f"page={page}, cursor={request_cursor}"
+            )
+        seen_request_cursors.add(request_cursor)
+
+        logging.info(
+            "Comment page start task_id=%s page=%d cursor=%s",
+            task_id,
+            page,
+            request_cursor,
+        )
+        r = safe_get(
+            f"https://api.clickup.com/api/v2/task/{task_id}/comment",
+            params=params,
+            operation=f"list_comments task_id={task_id} page={page}",
+        )
         if r.status_code == 404:
+            logging.info(
+                "Comment pagination finished task_id=%s page=%d reason=404",
+                task_id,
+                page,
+            )
             break
 
         batch = r.json().get("comments", [])
         if not batch:
+            logging.info(
+                "Comment pagination finished task_id=%s page=%d reason=empty",
+                task_id,
+                page,
+            )
             break
 
+        page_signature = tuple(str(comment.get("id", "")) for comment in batch)
+        if not any(page_signature):
+            raise RuntimeError(
+                f"Comment page contained no usable comment IDs for "
+                f"task_id={task_id}, page={page}"
+            )
+        if page_signature in seen_page_signatures:
+            raise RuntimeError(
+                f"Repeated comment page detected for task_id={task_id}, "
+                f"page={page}, first_comment_id={page_signature[0] if page_signature else ''}, "
+                f"last_comment_id={page_signature[-1] if page_signature else ''}"
+            )
+        seen_page_signatures.add(page_signature)
+
         all_comments.extend(batch)
+        logging.info(
+            "Comment page complete task_id=%s page=%d "
+            "batch_count=%d total_comments=%d",
+            task_id,
+            page,
+            len(batch),
+            len(all_comments),
+        )
 
         last = batch[-1]
         last_id = last.get("id")
@@ -406,6 +690,7 @@ def get_comments(task_id) -> list:
             break
 
         params = {"start_id": last_id, "start": last_date}
+        page += 1
 
     return all_comments
 
@@ -415,7 +700,10 @@ def get_comments(task_id) -> list:
 # ensuring the backup contains detailed task content and relationships.
 def get_task_details(task_id) -> object:
     try:
-        r = safe_get(f"https://api.clickup.com/api/v2/task/{task_id}")
+        r = safe_get(
+            f"https://api.clickup.com/api/v2/task/{task_id}",
+            operation=f"get_task_details task_id={task_id}",
+        )
         if r.status_code == 404:
             return None
         return r.json()
@@ -430,7 +718,10 @@ def get_task_details(task_id) -> object:
 # is needed without processing the full task object elsewhere.
 def get_attachments(task_id) -> list:
     try:
-        r = safe_get(f"https://api.clickup.com/api/v2/task/{task_id}")
+        r = safe_get(
+            f"https://api.clickup.com/api/v2/task/{task_id}",
+            operation=f"get_attachments task_id={task_id}",
+        )
         if r.status_code == 404:
             return []
         task_data = r.json()
@@ -451,7 +742,7 @@ def _retry_sleep_seconds(resp, attempt: int) -> int:
     ra = resp.headers.get("Retry-After")
     if ra:
         try:
-            return max(1, int(float(ra)))  # Sometimes Retry-After can be "1.0".
+            return _bounded_retry_sleep(float(ra))
         except ValueError:
             pass
 
@@ -459,12 +750,12 @@ def _retry_sleep_seconds(resp, attempt: int) -> int:
     reset_ts = resp.headers.get("X-RateLimit-Reset")
     if reset_ts:
         try:
-            return max(1, int(reset_ts) - int(time.time()) + 1)
+            return _bounded_retry_sleep(int(reset_ts) - int(time.time()) + 1)
         except ValueError:
             pass
 
     # Fallback: exponential backoff (capped).
-    return min(2 ** min(attempt, 6), 60)
+    return _bounded_retry_sleep(min(2 ** min(attempt, 6), 60))
 
 
 # Download a single attachment file to disk with retry support, temporary
@@ -536,7 +827,13 @@ def _record_attachment_failure(
 
     status_part = f" HTTP {status}" if status is not None else ""
     message_part = f" - {message}" if message else ""
-    logging.warning(f"Attachment download failed [{kind}]{status_part}: {url}{message_part}")
+    logging.warning(
+        "Attachment download failed [%s]%s: %s%s",
+        kind,
+        status_part,
+        _url_for_log(url),
+        message_part,
+    )
 
 
 def _is_clickup_attachment_url(url: str) -> bool:
@@ -602,8 +899,23 @@ def download_attachment(
 
     tmp_path = dest_path + ".part"
     last_exception = None
+    log_url = _url_for_log(url)
 
     for attempt in range(1, MAX_RETRIES + 1):
+        r = None
+        started = time.monotonic()
+        logging.info(
+            "Attachment download start attempt=%d/%d url=%s dest=%s "
+            "expected_size=%s connect_timeout=%.1fs read_timeout=%.1fs",
+            attempt,
+            MAX_RETRIES,
+            log_url,
+            dest_path,
+            expected_size,
+            HTTP_CONNECT_TIMEOUT_SECONDS,
+            ATTACHMENT_READ_TIMEOUT_SECONDS,
+        )
+
         try:
             # Do not send HEADERS here. HEADERS contains ClickUp API auth and
             # currently causes 401 responses from p.clickup-attachments.com.
@@ -611,13 +923,29 @@ def download_attachment(
                 url,
                 headers=ATTACHMENT_DOWNLOAD_HEADERS,
                 stream=True,
-                timeout=(10, 60),
+                timeout=ATTACHMENT_TIMEOUT,
                 allow_redirects=True,
             )
             status = r.status_code
+            logging.info(
+                "Attachment response attempt=%d/%d status=%d elapsed=%.2fs "
+                "url=%s final_url=%s",
+                attempt,
+                MAX_RETRIES,
+                status,
+                time.monotonic() - started,
+                log_url,
+                _url_for_log(r.url),
+            )
 
             # Handle retryable HTTP statuses.
             if status in RETRY_STATUS_CODES:
+                if attempt >= MAX_RETRIES:
+                    last_exception = RequestException(
+                        f"Attachment HTTP {status} after {MAX_RETRIES} attempts"
+                    )
+                    break
+
                 sleep_s = _retry_sleep_seconds(r, attempt)
                 if status == 429:
                     logging.warning(f"Attachment rate-limited, sleeping {sleep_s}s ({attempt}/{MAX_RETRIES})")
@@ -645,14 +973,13 @@ def download_attachment(
 
             r.raise_for_status()
 
-            original_host = urlparse(url).netloc
             final_host = urlparse(r.url).netloc
             if _is_clickup_attachment_url(url) and not final_host.endswith("clickup-attachments.com"):
                 _record_attachment_failure(
                     "redirect",
                     url,
                     status=status,
-                    message=f"redirected to {r.url}",
+                    message=f"redirected to {_url_for_log(r.url)}",
                 )
                 r.close()
                 return False, 0.0
@@ -666,7 +993,10 @@ def download_attachment(
                     "html",
                     url,
                     status=status,
-                    message=f"content-type={content_type}; final_url={r.url}",
+                    message=(
+                        f"content-type={content_type}; "
+                        f"final_url={_url_for_log(r.url)}"
+                    ),
                 )
                 r.close()
                 return False, 0.0
@@ -717,12 +1047,28 @@ def download_attachment(
             total_size_mb += size_mb
             total_attachments_downloaded += 1
 
-            logging.debug(f"Successfully downloaded: {dest_path} ({size_mb:.2f} MB)")
+            logging.info(
+                "Attachment download complete attempt=%d/%d elapsed=%.2fs "
+                "size_mb=%.2f dest=%s",
+                attempt,
+                MAX_RETRIES,
+                time.monotonic() - started,
+                size_mb,
+                dest_path,
+            )
             return True, size_mb
 
         except RequestException as e:
             last_exception = e
-            logging.warning(f"Network error downloading {url}: {e} ({attempt}/{MAX_RETRIES})")
+            logging.warning(
+                "Attachment network exception attempt=%d/%d elapsed=%.2fs "
+                "url=%s error=%s",
+                attempt,
+                MAX_RETRIES,
+                time.monotonic() - started,
+                log_url,
+                e,
+            )
 
             try:
                 if os.path.exists(tmp_path):
@@ -731,12 +1077,21 @@ def download_attachment(
                 pass
 
             if attempt < MAX_RETRIES:
-                time.sleep(min(2 ** min(attempt, 6), 60))
+                time.sleep(_bounded_retry_sleep(min(2 ** min(attempt, 6), 60)))
                 continue
 
         except Exception as e:
             last_exception = e
-            logging.error(f"Error downloading attachment {url} to {dest_path}: {e}")
+            logging.error(
+                "Attachment exception attempt=%d/%d elapsed=%.2fs "
+                "url=%s dest=%s error=%s",
+                attempt,
+                MAX_RETRIES,
+                time.monotonic() - started,
+                log_url,
+                dest_path,
+                e,
+            )
 
             try:
                 if os.path.exists(tmp_path):
@@ -745,8 +1100,12 @@ def download_attachment(
                 pass
 
             if attempt < MAX_RETRIES:
-                time.sleep(min(2 ** min(attempt, 6), 60))
+                time.sleep(_bounded_retry_sleep(min(2 ** min(attempt, 6), 60)))
                 continue
+
+        finally:
+            if r is not None:
+                r.close()
 
     _record_attachment_failure(
         "network",
@@ -762,12 +1121,20 @@ def download_attachment(
 def safe_file_write(file_path, data) -> bool:
     # Write JSON file.
     backup_path = f"{file_path}.backup"
+    started = time.monotonic()
+    logging.info("File write start path=%s", file_path)
     try:
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
 
         with open(backup_path, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
         os.replace(backup_path, file_path)
+        logging.info(
+            "File write complete path=%s elapsed=%.2fs size_bytes=%d",
+            file_path,
+            time.monotonic() - started,
+            os.path.getsize(file_path),
+        )
         return True
     except Exception as e:
         logging.error(f"Error writing to {file_path}: {e}")
@@ -819,11 +1186,21 @@ def process_list(lst, space_dir) -> dict:
     total_attachments_size = 0
 
     with tqdm(tasks, desc=f"Processing {list_name[:30]}", unit="tasks", leave=False) as pbar:
-        for task in pbar:
+        for task_index, task in enumerate(pbar, 1):
+            tid = "unknown"
             try:
                 tid = task.get("id")
                 task_name = task.get("name", "Unnamed Task")
                 pbar.set_postfix_str(f"Current: {task_name[:20]}...")
+
+                logging.info(
+                    "Task processing start list_id=%s task=%d/%d task_id=%s name=%r",
+                    list_id,
+                    task_index,
+                    len(tasks),
+                    tid,
+                    task_name,
+                )
 
                 total_tasks_processed += 1
 
@@ -835,6 +1212,12 @@ def process_list(lst, space_dir) -> dict:
 
                 attachments_meta = task_full.get("attachments", [])
                 att_data = []
+                logging.info(
+                    "Task content fetched task_id=%s comments=%d attachments=%d",
+                    tid,
+                    len(comments),
+                    len(attachments_meta),
+                )
 
                 if attachments_meta:
                     att_dir = os.path.join(space_dir, "attachments", str(tid))
@@ -864,6 +1247,15 @@ def process_list(lst, space_dir) -> dict:
                             fname = f"{name}_{int(time.time())}{ext}"
                             dest = os.path.join(att_dir, fname)
 
+                        logging.info(
+                            "Attachment processing start task_id=%s attachment_id=%s "
+                            "name=%r expected_size=%s",
+                            tid,
+                            att_id,
+                            original_name,
+                            att.get("size"),
+                        )
+
                         success, size_mb = download_attachment(
                             url,
                             dest,
@@ -887,6 +1279,15 @@ def process_list(lst, space_dir) -> dict:
 
                         if success:
                             total_attachments_size += size_mb
+
+                        logging.info(
+                            "Attachment processing complete task_id=%s attachment_id=%s "
+                            "downloaded=%s size_mb=%.2f",
+                            tid,
+                            att_id,
+                            success,
+                            size_mb,
+                        )
 
                 task_backup = {
                     "id": tid,
@@ -928,6 +1329,13 @@ def process_list(lst, space_dir) -> dict:
                 }
 
                 list_data["tasks"].append(task_backup)
+                logging.info(
+                    "Task processing complete list_id=%s task=%d/%d task_id=%s",
+                    list_id,
+                    task_index,
+                    len(tasks),
+                    tid,
+                )
 
             except Exception as ex:
                 logging.error(f"Error processing task {tid}: {ex}")
@@ -949,7 +1357,10 @@ def process_list(lst, space_dir) -> dict:
 # and configuration information.
 def get_space_details(space_id) -> object | None:
     try:
-        r = safe_get(f"https://api.clickup.com/api/v2/space/{space_id}")
+        r = safe_get(
+            f"https://api.clickup.com/api/v2/space/{space_id}",
+            operation=f"get_space_details space_id={space_id}",
+        )
         if r.status_code == 404:
             return None
         return r.json()
@@ -963,7 +1374,10 @@ def get_space_details(space_id) -> object | None:
 # This supplements folder discovery with detailed properties needed in the backup.
 def get_folder_details(folder_id) -> object | None:
     try:
-        r = safe_get(f"https://api.clickup.com/api/v2/folder/{folder_id}")
+        r = safe_get(
+            f"https://api.clickup.com/api/v2/folder/{folder_id}",
+            operation=f"get_folder_details folder_id={folder_id}",
+        )
         if r.status_code == 404:
             return None
         return r.json()
@@ -1120,11 +1534,19 @@ def generate_summary_report() -> dict:
 # Write plain text atomically by using a temporary file and then replacing
 # the target. This helps prevent half-written files if the process crashes.
 def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    started = time.monotonic()
+    logging.info("Atomic text write start path=%s", path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", delete=False, dir=str(path.parent), encoding=encoding) as tf:
         tf.write(text)
         tmp_name = tf.name
     os.replace(tmp_name, path)  # Atomic rename on the same filesystem.
+    logging.info(
+        "Atomic text write complete path=%s elapsed=%.2fs size_bytes=%d",
+        path,
+        time.monotonic() - started,
+        path.stat().st_size,
+    )
 
 
 # Serialize data as JSON and write it atomically.
@@ -1355,19 +1777,51 @@ def append_attachment_health_issue_if_needed() -> None:
 def make_zip_from_dir(source_dir: str) -> Path:
     source = Path(source_dir)
     zip_base = source.parent / source.name
+    started = time.monotonic()
+    logging.info("ZIP creation start source=%s", source)
     zip_path = shutil.make_archive(str(zip_base), "zip", root_dir=str(source))
-    return Path(zip_path)
+    result = Path(zip_path)
+    logging.info(
+        "ZIP creation complete source=%s path=%s elapsed=%.2fs size_bytes=%d",
+        source,
+        result,
+        time.monotonic() - started,
+        result.stat().st_size,
+    )
+    return result
 
 
 # Upload a local file to Google Cloud Storage under the specified remote path.
 # This is used to push the final backup ZIP and manifest into the bucket.
 def upload_file(bucket_name: str, local_path: str, remote_path: str) -> None:
+    started = time.monotonic()
+    local_size = os.path.getsize(local_path)
+    logging.info(
+        "GCS upload start local_path=%s remote_path=gs://%s/%s "
+        "size_bytes=%d timeout=%.1fs",
+        local_path,
+        bucket_name,
+        remote_path,
+        local_size,
+        GCS_OPERATION_TIMEOUT_SECONDS,
+    )
     try:
         client = storage.Client(project=os.getenv("GCLOUD_PROJECT"))
         bucket = client.bucket(bucket_name)
         blob = bucket.blob(remote_path)
-        blob.upload_from_filename(local_path)
-        logging.info(f"Successfully uploaded {local_path} to gs://{bucket_name}/{remote_path}")
+        blob.upload_from_filename(
+            local_path,
+            timeout=GCS_OPERATION_TIMEOUT_SECONDS,
+        )
+        logging.info(
+            "GCS upload complete local_path=%s remote_path=gs://%s/%s "
+            "elapsed=%.2fs size_bytes=%d",
+            local_path,
+            bucket_name,
+            remote_path,
+            time.monotonic() - started,
+            local_size,
+        )
     except Exception as e:
         logging.error(
             f"Error uploading {local_path} to gs://{bucket_name}/{remote_path}: {e}"
@@ -1421,9 +1875,22 @@ def _list_manifest_blobs(bucket: storage.Bucket) -> list[str]:
     manifest_blobs: list[str] = []
 
     for root in ("daily/", "monthly/"):
-        for blob in bucket.list_blobs(prefix=root):
+        started = time.monotonic()
+        logging.info("GCS manifest listing start prefix=%s", root)
+        root_count = 0
+        for blob in bucket.list_blobs(
+            prefix=root,
+            timeout=GCS_OPERATION_TIMEOUT_SECONDS,
+        ):
             if blob.name.endswith("/manifest.json"):
                 manifest_blobs.append(blob.name)
+                root_count += 1
+        logging.info(
+            "GCS manifest listing complete prefix=%s manifests=%d elapsed=%.2fs",
+            root,
+            root_count,
+            time.monotonic() - started,
+        )
 
     return manifest_blobs
 
@@ -1457,8 +1924,16 @@ def _load_runs_from_gcs(bucket: storage.Bucket) -> list[GCSRunInfo]:
         sort_ts = datetime.now().timestamp()
 
         try:
-            data = blob.download_as_bytes()
+            logging.info("GCS manifest download start blob=%s", manifest_name)
+            started = time.monotonic()
+            data = blob.download_as_bytes(timeout=GCS_OPERATION_TIMEOUT_SECONDS)
             status, sort_ts = _parse_manifest_bytes(data)
+            logging.info(
+                "GCS manifest download complete blob=%s status=%s elapsed=%.2fs",
+                manifest_name,
+                status,
+                time.monotonic() - started,
+            )
         except Exception as e:
             logging.warning(f"Retention: failed to parse manifest {manifest_name}: {e}")
 
@@ -1484,16 +1959,28 @@ def _load_runs_from_gcs(bucket: storage.Bucket) -> list[GCSRunInfo]:
 # Delete all objects under a given GCS prefix, or log what would be deleted
 # if dry-run mode is enabled. This is the low-level delete helper for retention.
 def _delete_prefix(bucket: storage.Bucket, prefix: str, *, dry_run: bool = False) -> None:
-    blobs = list(bucket.list_blobs(prefix=prefix))
+    started = time.monotonic()
+    logging.info("GCS prefix deletion scan start prefix=%s dry_run=%s", prefix, dry_run)
+    blobs = list(bucket.list_blobs(
+        prefix=prefix,
+        timeout=GCS_OPERATION_TIMEOUT_SECONDS,
+    ))
 
     if dry_run:
         logging.info(f"[DRY RUN] Would delete {len(blobs)} blob(s) under {prefix}")
         return
 
     for blob in blobs:
-        blob.delete()
+        logging.info("GCS blob delete start blob=%s", blob.name)
+        blob.delete(timeout=GCS_OPERATION_TIMEOUT_SECONDS)
+        logging.info("GCS blob delete complete blob=%s", blob.name)
 
-    logging.info(f"Retention: deleted {len(blobs)} blob(s) under {prefix}")
+    logging.info(
+        "Retention: deleted %d blob(s) under %s elapsed=%.2fs",
+        len(blobs),
+        prefix,
+        time.monotonic() - started,
+    )
 
 
 # Apply retention rules to backups stored in GCS.
@@ -1508,6 +1995,16 @@ def enforce_retention_gcs(
     keep_non_success: int = 2,
     dry_run: bool = False,
 ) -> None:
+    started = time.monotonic()
+    logging.info(
+        "Retention start bucket=%s current_run_prefix=%s keep_success=%d "
+        "keep_non_success=%d dry_run=%s",
+        bucket_name,
+        current_run_prefix,
+        keep_success,
+        keep_non_success,
+        dry_run,
+    )
     client = storage.Client(project=project_id)
     bucket = client.bucket(bucket_name)
 
@@ -1550,6 +2047,14 @@ def enforce_retention_gcs(
         except Exception as e:
             logging.error(f"Retention: failed to delete prefix {r.prefix}: {e}")
 
+    logging.info(
+        "Retention complete bucket=%s elapsed=%.2fs runs_seen=%d runs_kept=%d",
+        bucket_name,
+        time.monotonic() - started,
+        len(runs),
+        len(keep_set),
+    )
+
 
 # Run the full backup process from start to finish.
 # This orchestrates setup, space discovery, export, validation, manifest
@@ -1564,6 +2069,18 @@ def run_backup():
 
     logging.info("🚀 Starting ClickUp backup process")
     logging.info(f"📁 Export directory: {os.path.abspath(EXPORT_DIR)}")
+    logging.info(
+        "Runtime safeguards: max_retries=%d connect_timeout=%.1fs "
+        "api_read_timeout=%.1fs attachment_read_timeout=%.1fs "
+        "max_retry_sleep=%ds max_pagination_pages=%d gcs_timeout=%.1fs",
+        MAX_RETRIES,
+        HTTP_CONNECT_TIMEOUT_SECONDS,
+        HTTP_READ_TIMEOUT_SECONDS,
+        ATTACHMENT_READ_TIMEOUT_SECONDS,
+        MAX_RETRY_SLEEP_SECONDS,
+        MAX_PAGINATION_PAGES,
+        GCS_OPERATION_TIMEOUT_SECONDS,
+    )
     logging.info(
         "Attachment policy: min_download_ratio=%s, actionable_failure_ratio_limit=%s, "
         "failure_min_count=%s, size_mismatch_limit=%s, size_mismatch_ratio_limit=%s, "
