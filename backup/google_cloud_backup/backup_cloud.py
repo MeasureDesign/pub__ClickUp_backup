@@ -145,6 +145,52 @@ total_size_mb = 0
 success_log = []
 error_log = []
 
+# ClickUp API performance and rate-limit metrics.
+clickup_api_request_attempts = 0
+clickup_api_elapsed_seconds = 0.0
+clickup_rate_limit_events = 0
+clickup_rate_limit_sleep_seconds = 0
+
+clickup_api_attempts_by_operation = defaultdict(int)
+clickup_api_elapsed_by_operation = defaultdict(float)
+clickup_rate_limit_events_by_operation = defaultdict(int)
+clickup_rate_limit_sleep_by_operation = defaultdict(int)
+clickup_rate_limit_limits_seen = defaultdict(int)
+
+
+def _operation_group(operation: str) -> str:
+    # Removes task IDs and other parameters:
+    # "get_task_details task_id=123" becomes "get_task_details".
+    return (operation or "unknown").split(maxsplit=1)[0]
+
+
+def get_clickup_api_metrics() -> dict:
+    average_seconds = (
+        clickup_api_elapsed_seconds / clickup_api_request_attempts
+        if clickup_api_request_attempts
+        else 0.0
+    )
+
+    return {
+        "request_attempts": clickup_api_request_attempts,
+        "elapsed_seconds": round(clickup_api_elapsed_seconds, 3),
+        "average_request_seconds": round(average_seconds, 4),
+        "rate_limit_events": clickup_rate_limit_events,
+        "rate_limit_sleep_seconds": clickup_rate_limit_sleep_seconds,
+        "rate_limit_limits_seen": dict(clickup_rate_limit_limits_seen),
+        "attempts_by_operation": dict(clickup_api_attempts_by_operation),
+        "elapsed_seconds_by_operation": {
+            key: round(value, 3)
+            for key, value in clickup_api_elapsed_by_operation.items()
+        },
+        "rate_limit_events_by_operation": dict(
+            clickup_rate_limit_events_by_operation
+        ),
+        "rate_limit_sleep_seconds_by_operation": dict(
+            clickup_rate_limit_sleep_by_operation
+        ),
+    }
+
 
 def _url_for_log(url: str) -> str:
     """Return a useful URL identifier without query strings or fragments."""
@@ -241,14 +287,31 @@ def ensure_min_free_space(path: Path, required_mb: int = 1024) -> bool:
 # Perform a GET request with retry behavior for rate limiting and temporary
 # server-side failures. This centralizes resilient API access so the rest
 # of the backup logic can rely on a safer request helper.
-def safe_get(url, params=None, *, operation: str = "clickup_api_get") -> requests.Response:
+def safe_get(
+    url,
+    params=None,
+    *,
+    operation: str = "clickup_api_get",
+) -> requests.Response:
     """Perform a bounded, fully logged ClickUp API GET request."""
+
+    global clickup_api_request_attempts
+    global clickup_api_elapsed_seconds
+    global clickup_rate_limit_events
+    global clickup_rate_limit_sleep_seconds
+
     last_exception: RequestException | None = None
     log_url = _url_for_log(url)
     params_log = _params_for_log(params)
+    operation_group = _operation_group(operation)
 
     for attempt in range(1, MAX_RETRIES + 1):
         started = time.monotonic()
+        response_received = False
+
+        clickup_api_request_attempts += 1
+        clickup_api_attempts_by_operation[operation_group] += 1
+
         logging.info(
             "HTTP GET start operation=%s attempt=%d/%d url=%s params=%s "
             "connect_timeout=%.1fs read_timeout=%.1fs",
@@ -268,7 +331,12 @@ def safe_get(url, params=None, *, operation: str = "clickup_api_get") -> request
                 params=params,
                 timeout=API_TIMEOUT,
             )
+            response_received = True
+
             elapsed = time.monotonic() - started
+            clickup_api_elapsed_seconds += elapsed
+            clickup_api_elapsed_by_operation[operation_group] += elapsed
+
             logging.info(
                 "HTTP GET response operation=%s attempt=%d/%d status=%d "
                 "elapsed=%.2fs url=%s",
@@ -280,46 +348,95 @@ def safe_get(url, params=None, *, operation: str = "clickup_api_get") -> request
                 log_url,
             )
 
-            # A missing object is an expected result for some discovery calls.
             if resp.status_code == 404:
                 return resp
 
             if resp.status_code in RETRY_STATUS_CODES:
-                if attempt >= MAX_RETRIES:
-                    resp.raise_for_status()
+                is_last_attempt = attempt >= MAX_RETRIES
 
                 if resp.status_code == 429:
+                    limit = resp.headers.get("X-RateLimit-Limit")
+                    remaining = resp.headers.get("X-RateLimit-Remaining")
                     reset_ts = resp.headers.get("X-RateLimit-Reset")
+                    retry_after = resp.headers.get("Retry-After")
+
+                    reset_in_seconds = None
+
                     if reset_ts:
                         try:
-                            requested_sleep = int(reset_ts) - int(time.time()) + 1
+                            reset_in_seconds = max(
+                                0,
+                                int(float(reset_ts)) - int(time.time()),
+                            )
+                            requested_sleep = reset_in_seconds + 1
                         except ValueError:
                             requested_sleep = 5
                     else:
                         try:
-                            requested_sleep = int(float(resp.headers.get("Retry-After", "5")))
+                            requested_sleep = int(float(retry_after or "5"))
                         except ValueError:
                             requested_sleep = 5
+
+                    sleep_s = _bounded_retry_sleep(requested_sleep)
+
+                    clickup_rate_limit_events += 1
+                    clickup_rate_limit_events_by_operation[
+                        operation_group
+                    ] += 1
+
+                    if limit:
+                        clickup_rate_limit_limits_seen[str(limit)] += 1
+
+                    logging.warning(
+                        "CLICKUP_RATE_LIMIT operation=%s attempt=%d/%d "
+                        "limit=%s remaining=%s reset_epoch=%s "
+                        "reset_in_seconds=%s retry_after=%s "
+                        "sleep_seconds=%d will_retry=%s",
+                        operation,
+                        attempt,
+                        MAX_RETRIES,
+                        limit,
+                        remaining,
+                        reset_ts,
+                        reset_in_seconds,
+                        retry_after,
+                        sleep_s,
+                        not is_last_attempt,
+                    )
+
                 else:
                     try:
-                        requested_sleep = int(float(resp.headers.get(
-                            "Retry-After",
-                            str(min(2 ** attempt, 60)),
-                        )))
+                        requested_sleep = int(float(
+                            resp.headers.get(
+                                "Retry-After",
+                                str(min(2 ** attempt, 60)),
+                            )
+                        ))
                     except ValueError:
                         requested_sleep = min(2 ** attempt, 60)
 
-                sleep_s = _bounded_retry_sleep(requested_sleep)
-                logging.warning(
-                    "HTTP GET retry operation=%s status=%d sleep=%ds "
-                    "attempt=%d/%d url=%s",
-                    operation,
-                    resp.status_code,
-                    sleep_s,
-                    attempt,
-                    MAX_RETRIES,
-                    log_url,
-                )
+                    sleep_s = _bounded_retry_sleep(requested_sleep)
+
+                    logging.warning(
+                        "HTTP GET retry operation=%s status=%d "
+                        "sleep=%ds attempt=%d/%d url=%s",
+                        operation,
+                        resp.status_code,
+                        sleep_s,
+                        attempt,
+                        MAX_RETRIES,
+                        log_url,
+                    )
+
+                if is_last_attempt:
+                    resp.raise_for_status()
+
+                if resp.status_code == 429:
+                    clickup_rate_limit_sleep_seconds += sleep_s
+                    clickup_rate_limit_sleep_by_operation[
+                        operation_group
+                    ] += sleep_s
+
                 resp.close()
                 time.sleep(sleep_s)
                 continue
@@ -329,12 +446,22 @@ def safe_get(url, params=None, *, operation: str = "clickup_api_get") -> request
 
         except RequestException as exc:
             last_exception = exc
-            elapsed = time.monotonic() - started
+
+            # If requests.get() failed before returning a response, its elapsed
+            # time has not yet been recorded.
+            if not response_received:
+                elapsed = time.monotonic() - started
+                clickup_api_elapsed_seconds += elapsed
+                clickup_api_elapsed_by_operation[operation_group] += elapsed
+            else:
+                elapsed = time.monotonic() - started
+
             response_status = (
                 exc.response.status_code
                 if exc.response is not None
                 else None
             )
+
             logging.warning(
                 "HTTP GET exception operation=%s attempt=%d/%d status=%s "
                 "elapsed=%.2fs url=%s error=%s",
@@ -347,9 +474,6 @@ def safe_get(url, params=None, *, operation: str = "clickup_api_get") -> request
                 exc,
             )
 
-            # Do not spend minutes retrying permanent client errors such as
-            # 400, 401, or 403. Connection failures have no response status
-            # and remain retryable.
             if (
                 response_status is not None
                 and response_status not in RETRY_STATUS_CODES
@@ -358,12 +482,14 @@ def safe_get(url, params=None, *, operation: str = "clickup_api_get") -> request
 
             if attempt < MAX_RETRIES:
                 sleep_s = _bounded_retry_sleep(min(2 ** attempt, 30))
+
                 logging.info(
                     "HTTP GET retrying operation=%s sleep=%ds url=%s",
                     operation,
                     sleep_s,
                     log_url,
                 )
+
                 time.sleep(sleep_s)
 
     message = (
@@ -371,10 +497,11 @@ def safe_get(url, params=None, *, operation: str = "clickup_api_get") -> request
         f"after {MAX_RETRIES} attempts"
     )
     logging.error(message)
+
     if last_exception is not None:
         raise last_exception
-    raise RuntimeError(message)
 
+    raise RuntimeError(message)
 
 # Retrieve all ClickUp spaces across all teams accessible to the API token.
 # This is the entry point for discovering what content needs to be backed up
@@ -2133,11 +2260,14 @@ def run_backup():
 
         print(f"\n[{i}/{len(spaces)}] 🎯 Processing space: {space_name}")
         logging.info(f"[{i}/{len(spaces)}] Processing space: {space_name}")
+
         try:
             backup_space(space)
+
         except Exception as e:
             print(f"❌ Critical error backing up space {space_name}: {e}")
             logging.error(f"Critical error backing up space {space_name}: {e}")
+
             error_log.append({
                 "severity": "critical",
                 "scope": "space",
@@ -2147,6 +2277,22 @@ def run_backup():
                 "error": str(e),
                 "trace": traceback.format_exc(),
             })
+
+        finally:
+            metrics = get_clickup_api_metrics()
+
+            logging.info(
+                "CLICKUP_API_CHECKPOINT space=%d/%d space_name=%r "
+                "request_attempts=%d request_elapsed_seconds=%.3f "
+                "rate_limit_events=%d rate_limit_sleep_seconds=%d",
+                i,
+                len(spaces),
+                space_name,
+                metrics["request_attempts"],
+                metrics["elapsed_seconds"],
+                metrics["rate_limit_events"],
+                metrics["rate_limit_sleep_seconds"],
+            )
 
     end_time = time.time()
     duration = end_time - start_time
@@ -2174,6 +2320,13 @@ def run_backup():
     logging.info(
         f"📊 Stats: {len(success_log)} spaces, {total_tasks_processed} tasks, "
         f"{total_attachments_downloaded}/{total_attachments_found} attachments downloaded"
+    )
+
+    clickup_api_metrics = get_clickup_api_metrics()
+
+    logging.info(
+        "CLICKUP_API_SUMMARY %s",
+        json.dumps(clickup_api_metrics, sort_keys=True),
     )
 
     export_dir = Path(EXPORT_DIR)
@@ -2287,6 +2440,8 @@ def run_backup():
         "attachment_not_found_critical": ATTACHMENT_NOT_FOUND_CRITICAL,
         "upload_zip_for_failed_runs": UPLOAD_ZIP_FOR_FAILED_RUNS,
         "total_size_mb": total_size_mb,
+
+        "clickup_api": clickup_api_metrics,
 
         "errors_total": errors_total,
         "critical_errors": critical_errors,
