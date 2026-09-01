@@ -723,6 +723,18 @@ def get_tasks(list_id) -> list:
                     new_tasks,
                     len(tasks_by_id),
                 )
+
+                if len(batch) < 100:
+                    logging.info(
+                        "Task pagination finished list_id=%s archived=%s page=%d "
+                        "reason=partial_page batch_count=%d",
+                        list_id,
+                        archived,
+                        page,
+                        len(batch),
+                    )
+                    break
+            
                 page += 1
 
     return list(tasks_by_id.values())
@@ -809,6 +821,16 @@ def get_comments(task_id) -> list:
             len(batch),
             len(all_comments),
         )
+
+        if len(batch) < 25:
+            logging.info(
+                "Comment pagination finished task_id=%s page=%d "
+                "reason=partial_page batch_count=%d",
+                task_id,
+                page,
+                len(batch),
+            )
+            break
 
         last = batch[-1]
         last_id = last.get("id")
